@@ -2,21 +2,34 @@
 
 Give an agent a way to look up a public fact without passing its chat history, files, or account connectors into the research prompt. A caller sends one question on standard input. A separate Codex CLI worker searches the web, and the caller gets JSON with findings, source links, and limitations.
 
-The wrapper reports success only after observing a completed hosted search event and a completed turn. This helps a caller distinguish “the search ran and found little” from “the worker could not sign in.” A receipt confirms tool use. It does not establish that each citation supports a claim.
+The wrapper reports success only after it observes a completed hosted search, a subsequent answer, and completion of that same turn. Any further event invalidates the receipt. The receipt counts the distinct URL strings in the answer. Review each source to see whether it supports the claim.
 
 ## Try it on Windows
 
-You need Windows, Python 3.10 or later, and a trusted, signed-in Windows Codex CLI reporting `codex-cli 0.171.0`. The wrapper uses only the Python standard library. It checks the CLI version because feature names and isolation settings can change between releases. Live testing used Python 3.12. The Codex account supplies the model and hosted search and may incur usage.
+You need Windows, Python 3.10 or later, and a trusted Windows Codex CLI reporting `codex-cli 0.171.0`. The wrapper uses the Python standard library. The exact CLI version matters because feature names and isolation settings can change. The signed-in Codex account supplies the model and hosted search and may incur usage.
 
-Download the repository and open PowerShell in its folder. With `codex.exe` on PATH, run:
+1. Download the repository, keep its files together, and open PowerShell in that folder. Run `python --version` to check your interpreter.
+2. If you already use Codex, run `codex.exe --version` and `codex.exe login status`. For a first sign-in, run `codex.exe login` in your own terminal.
+3. If the exact version is missing, download the archive for your Windows architecture from the [official 0.171.0 release](https://github.com/openai/codex/releases/tag/rust-v0.171.0). Extract the whole archive to a folder of your choice. On x64 the executable is named `codex-x86_64-pc-windows-msvc.exe`. Use its full path for the version and login checks and pass that path to the wrapper with `--codex`.
+
+With a trusted `codex.exe` on PATH, run this smoke test.
 
 ```powershell
 'What does IANA reserve example.com for? Cite IANA.' | python research.py
 ```
 
-For a managed installation, supply the absolute path with `--codex`. The worker inherits your normal Codex authentication environment. If your host maintains more than one account directory, select its active signed-in home for this process. A stale copy may still exist after an account has moved. Never put a credential in the question.
+For an extracted or managed installation, this example uses a placeholder path. Substitute the location of your trusted executable.
 
-The question must be UTF-8. For international text piped from Windows PowerShell 5.1, set `$OutputEncoding = [Text.UTF8Encoding]::new($false)` first.
+```powershell
+$worker = 'C:\Tools\Codex\codex-x86_64-pc-windows-msvc.exe'
+& $worker --version
+& $worker login status
+'What does IANA reserve example.com for? Cite IANA.' | python research.py --codex $worker
+```
+
+Bare executable names are resolved against absolute directories in PATH. The worker inherits the calling process's authentication environment. If your host has several Codex accounts, select the active signed-in home for this PowerShell session through `$env:CODEX_HOME`. Keep credentials out of the question.
+
+Send 1 to 12,000 Unicode characters as UTF-8. An initial UTF-8 BOM and one trailing pipeline line ending are accepted. For international text piped from Windows PowerShell 5.1, set `$OutputEncoding = [Text.UTF8Encoding]::new($false)` first.
 
 ## Calling from another agent
 
@@ -46,16 +59,20 @@ Set the script path to your installation. Pass the question through stdin. Do no
 }
 ```
 
-A successful search may return an empty findings array. On worker, validation, or timeout errors the caller receives a nonzero exit status. Common worker failures have short diagnostics on stderr. The wrapper does not pass raw worker logs to the caller.
+A successful search may return an empty findings array. Exit code 0 means stdout contains one JSON result. Input, worker, and validation errors return exit code 1 with an empty stdout and a JSON `error` on stderr. Invalid command-line options return exit code 2 and usage text. The version check has its own 15-second deadline. The research worker has a 180-second default deadline, adjustable with `--timeout`. Each invocation accepts up to 8 MiB of worker stdout and 1 MiB of worker stderr. Raw diagnostics stay out of the result.
 
 ## What is isolated
 
-The worker starts an ephemeral session in a new temporary directory. The profile requests minimal filesystem reads, disables shell networking and execution tools, ignores project rules and user configuration, and disables connectors, browser control and agent delegation. Hosted web search and the provider connection remain available. Enforcement depends on the trusted Codex executable and its Windows sandbox. The wrapper is a local command, without a server or plugins to install.
+Each CLI call has its own temporary working directory. A Windows Job Object contains each worker and its descendants. A separate session process owns the directory and watches a pipe held by the calling CLI. It stops the active worker and releases the directory on timeout or if the calling CLI is forcibly closed. The host must allow creation of the job.
+
+The profile requests the Windows MXC sandbox, minimal filesystem reads, shell networking off, and no approval prompts. It requests that shell, connector, browser and delegation features be disabled. It also requests an ephemeral session, skips the user's Codex config file and exec-policy rules, and sets the project instruction byte limit to zero. The CLI still uses its sign-in environment and contacts the provider for the model and hosted search.
+
+Enforcement depends on the trusted CLI and its sandbox. On 0.171.0, offline prompt inspection displayed generic patch, MCP resource and collaboration tools. During a live hosted search, the model also reported seeing descriptions for those tools. The feature listing reported `unified_exec` enabled despite the disable request. The pinned CLI exposes events for activity it reports. We found no documented `exec` option that enforces a hosted-search-only tool list. The wrapper withholds findings on unexpected events. That check happens after the reported action. The complete set of callable tools remains unverified.
 
 Send public questions only. The model provider receives the question, and the wrapper cannot detect every private detail in one. Treat all returned text and links as untrusted. The wrapper checks citation format and never fetches the cited pages itself. Review evidence before acting on a finding. For a hosted-only agent, another OS, or another research backend, an adapter and separate testing would be needed.
 
 ## Tests and license
 
-Run `python -m unittest -v` from this folder for offline tests. The tests exercise the event and output contract without using an account. For a live check, run the IANA example and inspect its cited page and receipt.
+Run `python -m unittest -v` from this folder for offline tests. These exercise input handling, receipts, URL format, and the Windows worker lifecycle without using an account. For a live check, run the IANA example and inspect its cited page and receipt.
 
 Licensed under GPL-2.0-or-later. See [LICENSE](LICENSE).
