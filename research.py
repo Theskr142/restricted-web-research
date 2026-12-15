@@ -18,13 +18,20 @@ import threading
 import time
 from urllib.parse import urlsplit
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 TESTED_VERSION = "codex-cli 0.171.0"
 WINDOWS = sys.platform == "win32"
 DEFAULT_BINARY = "codex.exe" if WINDOWS else "codex"
 CHECK_TIMEOUT = 15
 DEFAULT_TIMEOUT = 180
 MAX_QUESTION_CHARS = 12000
+MWMBL_TIMEOUT = 30
+MWMBL_QUERY_CHARS = 512
+MWMBL_RESULTS = 8
+TITLE_CHARS = 240
+SNIPPET_CHARS = 600
+URL_CHARS = 2048
+MWMBL_WORKER = Path(__file__).resolve().with_name("mwmbl_search.py")
 MAX_WORKER_STDOUT = 8 * 1024 * 1024
 MAX_WORKER_STDERR = 1024 * 1024
 SCHEMA = Path(__file__).resolve().with_name("result.schema.json")
@@ -128,6 +135,36 @@ def validate_answer(data):
     return len(urls)
 
 
+def validate_search_results(data):
+    """Check search excerpts separately from model-generated claims."""
+    if not isinstance(data, dict) or set(data) != {"results", "limitations"}:
+        raise ValueError
+    rows, limits = data["results"], data["limitations"]
+    if not isinstance(rows, list) or len(rows) > MWMBL_RESULTS:
+        raise ValueError
+    if not isinstance(limits, list) or not limits or not all(answer_text(s).strip() for s in limits):
+        raise ValueError
+    urls = set()
+    for row in rows:
+        if not isinstance(row, dict) or set(row) != {"title", "snippet", "source_url"}:
+            raise ValueError
+        title, snippet = answer_text(row["title"]), answer_text(row["snippet"])
+        if not title.strip() or len(title) > TITLE_CHARS or len(snippet) > SNIPPET_CHARS:
+            raise ValueError
+        url = answer_text(row["source_url"])
+        citation(url)
+        if len(url) > URL_CHARS or url in urls:
+            raise ValueError
+        urls.add(url)
+    return len(urls)
+
+
+def search_receipt(count):
+    # Only Codex's event stream can attest to a completed hosted search tool call.
+    return {"provider": "mwmbl", "search_api_observed": True,
+            "hosted_search_observed": False, "distinct_source_urls": count}
+
+
 def result(events):
     turn = "before"
     searched = False
@@ -221,12 +258,13 @@ def failed_worker_message(worker):
     return failure("\n".join(diagnostics))
 
 
-def read_question(source):
+def read_question(source, provider="codex"):
     # Four UTF-8 bytes per character, plus an optional BOM and a pipeline CRLF.
-    limit = 4 * MAX_QUESTION_CHARS + 3 + 2
+    maximum = MWMBL_QUERY_CHARS if provider == "mwmbl" else MAX_QUESTION_CHARS
+    limit = 4 * maximum + 3 + 2
     raw = source.read(limit + 1)
     if len(raw) > limit:
-        raise ResearchError("Supply a public question of 1 to 12000 characters.")
+        raise ResearchError(f"Supply a public question of 1 to {maximum} characters.")
     if raw.endswith(b"\n"):
         raw = raw[:-1].removesuffix(b"\r")
     try:
@@ -250,7 +288,8 @@ def resolve_executable(binary):
         for candidate in candidates:
             if candidate.is_file() and (WINDOWS or os.access(candidate, os.X_OK)):
                 return str(candidate.resolve(strict=True))
-    raise ResearchError(f"Supply the installed {DEFAULT_BINARY} via --codex or PATH.")
+    raise ResearchError(f"Supply the installed {DEFAULT_BINARY} via --codex or PATH. "
+                        "For search without Codex, use --provider mwmbl.")
 
 
 class CallerLifetime:
@@ -294,12 +333,12 @@ def stop_worker(process):
             pass
 
 
-def run_posix_worker(args, directory, timeout, payload, lifetime):
+def run_posix_worker(args, directory, timeout, payload, lifetime, env):
     # Each invocation leads its own process group. A descendant can keep the
     # pipes open after the leader exits, so never wait for EOF unconditionally.
     with (
         selectors.DefaultSelector() as selector,
-        subprocess.Popen(args, cwd=directory, start_new_session=True, bufsize=0,
+        subprocess.Popen(args, cwd=directory, env=env, start_new_session=True, bufsize=0,
                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process,
         lifetime.supervise(process) if lifetime is not None else nullcontext(),
     ):
@@ -356,10 +395,10 @@ def run_posix_worker(args, directory, timeout, payload, lifetime):
                 stop_worker(process)
 
 
-def run_worker(args, directory, timeout, payload=None, *, lifetime=None):
+def run_worker(args, directory, timeout, payload=None, *, lifetime=None, env=None):
     if not WINDOWS:
-        return run_posix_worker(args, directory, timeout, payload, lifetime)
-    with subprocess.Popen([sys.executable, "-I", str(SUPERVISOR), *args], cwd=directory,
+        return run_posix_worker(args, directory, timeout, payload, lifetime, env)
+    with subprocess.Popen([sys.executable, "-I", str(SUPERVISOR), *args], cwd=directory, env=env,
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE) as process, (
             lifetime.supervise(process) if lifetime is not None else nullcontext()):
@@ -400,7 +439,11 @@ def run_worker(args, directory, timeout, payload=None, *, lifetime=None):
         return subprocess.CompletedProcess(args, process.returncode, output, diagnostics)
 
 
-def validate_question(question):
+def validate_question(question, provider="codex"):
+    if provider == "mwmbl":
+        if not isinstance(question, str) or not question.strip() or len(question) > MWMBL_QUERY_CHARS:
+            raise ResearchError(f"Supply a public Mwmbl query of 1 to {MWMBL_QUERY_CHARS} characters.")
+        return
     if not isinstance(question, str) or not question.strip() or len(question) > MAX_QUESTION_CHARS:
         raise ResearchError("Supply a public question of 1 to 12000 characters.")
 
@@ -419,13 +462,17 @@ def schema_properties(node, fields):
 
 def check_platform():
     if sys.platform not in {"win32", "linux", "darwin"}:
-        raise ResearchError("Use Windows, Linux or macOS with a supported Codex CLI.")
+        raise ResearchError("Use Windows, Linux or macOS.")
 
 
-def check_installation():
+def check_installation(provider="codex"):
     check_platform()
     if WINDOWS and not SUPERVISOR.is_file():
         raise ResearchError("Missing win_worker.py. Extract the complete package beside research.py.")
+    if provider == "mwmbl":
+        if not MWMBL_WORKER.is_file():
+            raise ResearchError("Missing mwmbl_search.py. Extract the complete package beside research.py.")
+        return
     try:
         schema = json.loads(SCHEMA.read_bytes())
         props = schema_properties(schema, {"findings": "array", "limitations": "array"})
@@ -436,8 +483,15 @@ def check_installation():
         raise ResearchError("Missing or invalid result.schema.json. Extract the complete package.") from exc
 
 
-def self_test():
+def self_test(provider="codex"):
     """Check the local worker path without starting Codex or making a search."""
+    if provider == "mwmbl":
+        sample = "offline \u96ea & test"
+        probe = mwmbl_search(sample, CHECK_TIMEOUT, offline=True)
+        if len(probe["results"]) != 1 or probe["results"][0]["title"] != sample:
+            raise ResearchError("Offline Mwmbl self-test failed. Check the extracted files.")
+        return {"status": "ok", "version": VERSION, "provider": provider,
+                "required_codex": None, "search_performed": False}
     check_installation()
     payload = "UTF-8 \u96ea\nline two\r\n".encode("utf-8")
     echo = [sys.executable, "-I", "-c", "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())"]
@@ -450,6 +504,41 @@ def self_test():
             raise ResearchError("Offline worker self-test failed. Check Python and the extracted files.")
     return {"status": "ok", "version": VERSION, "required_codex": TESTED_VERSION,
             "search_performed": False}
+
+
+def mwmbl_search(question, timeout, *, lifetime=None, offline=False):
+    """Use a single anonymous API call, without resolving or starting Codex."""
+    validate_question(question, "mwmbl")
+    check_installation("mwmbl")
+    command_line = [sys.executable, "-I", "-S", str(MWMBL_WORKER)]
+    if offline:
+        command_line.append("--self-test")
+    # The HTTP worker needs system paths and TLS settings, never account settings.
+    keys = ("SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "LANG", "LC_ALL", "LC_CTYPE",
+            "SSL_CERT_FILE", "SSL_CERT_DIR")
+    env = {key: os.environ[key] for key in keys if key in os.environ}
+    with tempfile.TemporaryDirectory(prefix="public-research-") as directory:
+        env.update(TEMP=directory, TMP=directory, TMPDIR=directory)
+        try:
+            worker = run_worker(command_line, directory, timeout, question.encode("utf-8"),
+                                lifetime=lifetime, env=env)
+        except subprocess.TimeoutExpired as exc:
+            unit = "second" if timeout == 1 else "seconds"
+            raise ResearchError(f"Mwmbl search timed out after {timeout} {unit}.") from exc
+    try:
+        if worker.returncode == 1 and not worker.stdout:
+            failure = json.loads(worker.stderr.decode("utf-8"))
+            if isinstance(failure, dict) and set(failure) == {"error"}:
+                raise ResearchError(answer_text(failure["error"]))
+        if worker.returncode or worker.stderr:
+            raise ValueError
+        data = json.loads(worker.stdout.decode("utf-8"))
+        count = validate_search_results(data)
+    except (ValueError, TypeError, KeyError, RecursionError) as exc:
+        raise ResearchError("Unexpected search worker response. No results released.") from exc
+    if not offline:
+        data["receipt"] = search_receipt(count)
+    return data
 
 
 def research(question, binary, timeout, *, lifetime=None):
@@ -482,11 +571,16 @@ def research(question, binary, timeout, *, lifetime=None):
         return result(events)
 
 
-def session_command(binary, timeout):
+def provider_options(provider, binary, timeout):
+    selection = ["--provider", "mwmbl"] if provider == "mwmbl" else [f"--codex={binary}"]
+    return [*selection, "--timeout", str(timeout)]
+
+
+def session_command(binary, timeout, provider="codex"):
     """Start a separate session owned by the CLI or by the local MCP server."""
     # Keep a name like "-worker.exe" attached to its option on the second parse.
     command_line = [sys.executable, "-I", str(Path(__file__).resolve()), "--worker-session",
-                    f"--codex={binary}", "--timeout", str(timeout)]
+                    *provider_options(provider, binary, timeout)]
     options = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if WINDOWS else {"start_new_session": True}
     return command_line, options
 
@@ -495,10 +589,10 @@ def session_frame(question):
     return json.dumps(question).encode("ascii") + b"\n"
 
 
-def call_session(question, binary, timeout):
+def call_session(question, binary, timeout, provider="codex"):
     # The session owns the temporary directory. Keeping its control pipe open
     # lets it distinguish normal execution from abrupt termination of this CLI.
-    command_line, options = session_command(binary, timeout)
+    command_line, options = session_command(binary, timeout, provider)
     with subprocess.Popen(command_line, stdin=subprocess.PIPE, **options) as session:
         try:
             session.stdin.write(session_frame(question))
@@ -508,30 +602,42 @@ def call_session(question, binary, timeout):
             session.stdin.close()
 
 
+def add_provider_options(parser):
+    parser.add_argument("--provider", choices=("codex", "mwmbl"), default="codex",
+                        help="codex for a signed-in research worker (default), mwmbl for search without an account")
+    parser.add_argument("--codex", metavar="EXE", help=f"trusted Codex executable, defaulting to {DEFAULT_BINARY} on PATH")
+    parser.add_argument("--timeout", type=int, metavar="SECONDS",
+                        help=f"deadline in whole seconds, {DEFAULT_TIMEOUT} for Codex or {MWMBL_TIMEOUT} for Mwmbl. "
+                             f"The Codex version check has a separate {CHECK_TIMEOUT}-second deadline.")
+
+
+def configure_provider(parser, args):
+    if args.provider == "mwmbl" and args.codex is not None:
+        parser.error("--codex cannot be combined with --provider mwmbl")
+    if args.provider == "codex" and args.codex is None:
+        args.codex = DEFAULT_BINARY
+    if args.timeout is None:
+        args.timeout = MWMBL_TIMEOUT if args.provider == "mwmbl" else DEFAULT_TIMEOUT
+    if not 1 <= args.timeout <= int(threading.TIMEOUT_MAX):
+        parser.error(f"--timeout must be between 1 and {int(threading.TIMEOUT_MAX)} seconds")
+    return args
+
+
 def parse_args():
     parser = argparse.ArgumentParser(
         description=__doc__, allow_abbrev=False,
-        epilog=(f"Research requires {TESTED_VERSION} and a signed-in account. "
-                f"Questions may contain up to {MAX_QUESTION_CHARS:,} characters. "
+        epilog=(f"Use --provider mwmbl for up to {MWMBL_QUERY_CHARS} characters of public search terms. "
+                f"Codex mode requires {TESTED_VERSION} and accepts up to {MAX_QUESTION_CHARS:,} characters. "
                 "Exit 0 means success, 1 reports a JSON error on stderr and 2 indicates invalid options."))
     parser.add_argument("--version", action="version", version=f"restricted-web-research {VERSION}")
     parser.add_argument("--self-test", action="store_true",
                         help="check the local files and worker offline, without running Codex")
-    parser.add_argument("--codex", metavar="EXE", help=f"trusted Codex executable, defaulting to {DEFAULT_BINARY} on PATH")
-    parser.add_argument("--timeout", type=int, metavar="SECONDS",
-                        help=f"research deadline in whole seconds, {DEFAULT_TIMEOUT} by default. "
-                             f"The version check has a separate {CHECK_TIMEOUT}-second deadline.")
+    add_provider_options(parser)
     parser.add_argument("--worker-session", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.self_test and (args.codex is not None or args.timeout is not None or args.worker_session):
-        parser.error("--self-test runs alone, without a worker path or timeout")
-    if args.codex is None:
-        args.codex = DEFAULT_BINARY
-    if args.timeout is None:
-        args.timeout = DEFAULT_TIMEOUT
-    if not 1 <= args.timeout <= int(threading.TIMEOUT_MAX):
-        parser.error(f"--timeout must be between 1 and {int(threading.TIMEOUT_MAX)} seconds")
-    return args
+        parser.error("--self-test accepts a provider but no worker path or timeout")
+    return configure_provider(parser, args)
 
 
 def run_session(args):
@@ -545,6 +651,8 @@ def run_session(args):
         raise ResearchError("Invalid worker session request.") from exc
     lifetime = CallerLifetime()
     threading.Thread(target=lifetime.watch, args=(sys.stdin.fileno(),), daemon=True).start()
+    if args.provider == "mwmbl":
+        return mwmbl_search(question, args.timeout, lifetime=lifetime)
     return research(question, args.codex, args.timeout, lifetime=lifetime)
 
 
@@ -552,14 +660,14 @@ def main():
     args = parse_args()
     try:
         if args.self_test:
-            data = self_test()
+            data = self_test(args.provider)
         elif args.worker_session:
             data = run_session(args)
         else:
-            question = read_question(sys.stdin.buffer)
-            validate_question(question)
+            question = read_question(sys.stdin.buffer, args.provider)
+            validate_question(question, args.provider)
             check_platform()
-            return call_session(question, args.codex, args.timeout)
+            return call_session(question, args.codex, args.timeout, args.provider)
     except (OSError, UnicodeError):
         error = "Could not read input or start the worker. Use UTF-8 input and check the installation."
     except ResearchError as exc:

@@ -25,7 +25,8 @@ class ReleaseTests(unittest.TestCase):
                 names = [f"{build_release.NAME}/{name}" for name in build_release.FILES]
                 self.assertEqual(bundle.namelist(), names)
                 for name in ("research.py", "win_worker.py", "result.schema.json", "LICENSE", "README.md",
-                             "research_mcp.py", "requirements-mcp.txt", "MCP.md", "test_posix.py", "test_mcp.py"):
+                             "research_mcp.py", "requirements-mcp.txt", "MCP.md", "test_posix.py", "test_mcp.py",
+                             "mwmbl_search.py", "test_mwmbl.py"):
                     self.assertIn(name, build_release.FILES)
             digest = sha256(archive.read_bytes()).hexdigest()
             self.assertEqual(checksum.read_text(encoding="ascii"), f"{digest}  {archive.name}\n")

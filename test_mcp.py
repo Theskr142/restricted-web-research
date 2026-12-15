@@ -52,6 +52,54 @@ if __name__ == "__main__":
 
 @unittest.skipUnless(HAS_SDK, "Optional MCP SDK is not installed")
 class McpTests(unittest.IsolatedAsyncioTestCase):
+    async def test_anonymous_config_can_be_used_with_no_codex_installation(self):
+        from test_mwmbl import install_fixture
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            package = root / "Search 雪"
+            package.mkdir()
+            install_fixture(package)
+            script = package / "research_mcp.py"
+            empty = root / "empty"
+            empty.mkdir()
+            env = {"PATH": str(empty), "CODEX_HOME": str(empty), "RESEARCH_FIXTURE_MARKER": "test"}
+            run = await asyncio.to_thread(
+                subprocess.run, [sys.executable, "-I", str(script), "--provider", "mwmbl", "--print-config"],
+                cwd=root, env=dict(os.environ, **env), capture_output=True, timeout=20, stdin=subprocess.DEVNULL)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertEqual(run.stderr, b"")
+            entry = json.loads(run.stdout)["mcpServers"]["restricted-web-research"]
+            self.assertEqual(entry, {"command": sys.executable,
+                              "args": ["-I", str(script), "--provider", "mwmbl", "--timeout", "30"]})
+            params = StdioServerParameters(**entry, cwd=root, env=env)
+            async with stdio_client(params) as streams:
+                async with ClientSession(*streams, read_timeout_seconds=timedelta(seconds=25)) as session:
+                    await session.initialize()
+                    tools = (await session.list_tools()).tools
+                    self.assertEqual([tool.name for tool in tools], [TOOL])
+                    self.assertIn("Mwmbl", tools[0].description)
+                    self.assertEqual(tools[0].inputSchema["properties"]["question"]["maxLength"], 512)
+                    for args in ({"question": "q" * 513}, {"question": "q", "provider": "codex"},
+                                 {"question": "q", "url": "https://example.org/"}, {"question": "  "}):
+                        self.assertTrue((await session.call_tool(TOOL, args)).isError)
+                    failure = await session.call_tool(TOOL, {"question": "busy"})
+                    self.assertTrue(failure.isError)
+                    self.assertIn("limit", failure.content[0].text)
+                    start = time.monotonic()
+                    queries = ["First 雪", "Second 🌍"]
+                    replies = await asyncio.gather(*(session.call_tool(TOOL, {"question": q}) for q in queries))
+                    self.assertGreaterEqual(time.monotonic() - start, 0.9)
+                    for query, reply in zip(queries, replies):
+                        self.assertFalse(reply.isError, reply.content)
+                        result = reply.structuredContent
+                        self.assertEqual(json.loads(reply.content[0].text), result)
+                        self.assertEqual(result["results"][0]["title"], query)
+                        self.assertEqual(result["receipt"]["provider"], "mwmbl")
+                        self.assertFalse(result["receipt"]["hosted_search_observed"])
+                        self.assertEqual(result["receipt"]["distinct_source_urls"], 1)
+            self.assertEqual(list(empty.iterdir()), [])
+
     def test_generated_settings_use_absolute_paths_without_launching_a_worker(self):
         server = Path(__file__).resolve().with_name("research_mcp.py")
         with tempfile.TemporaryDirectory() as tmp:
@@ -147,7 +195,7 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
         # Python cleanup. Its session must detect EOF on the control pipe.
         launcher = (
             "import anyio, sys, types; sys.path.insert(0, sys.argv[1]); import research_mcp; "
-            "options = types.SimpleNamespace(codex=sys.argv[2], timeout=37); "
+            "options = types.SimpleNamespace(provider='codex', codex=sys.argv[2], timeout=37); "
             "anyio.run(research_mcp.run_session, options, 'wait')"
         )
         # Use the test runner's directory. On Windows a child keeps its current

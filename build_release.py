@@ -13,7 +13,7 @@ NAME = f"restricted-web-research-{VERSION}"
 # Include the source, tests and builder. Never package a working directory wholesale.
 FILES = (
     "README.md", "LICENSE", "CHANGELOG.md",
-    "research.py", "win_worker.py", "result.schema.json",
+    "research.py", "win_worker.py", "result.schema.json", "mwmbl_search.py", "test_mwmbl.py",
     "research_mcp.py", "requirements-mcp.txt", "MCP.md", "test_mcp.py", "test_posix.py",
     "build_release.py", "test_cli.py", "test_contract.py", "test_example.py",
     "test_integration.py", "test_research.py", "test_release.py", "test_worker.py",

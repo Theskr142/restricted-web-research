@@ -1,5 +1,12 @@
 # Change log
 
+## 0.3.0
+
+- Choose `--provider mwmbl` for [web search without a Codex account or API key](README.md#search-without-an-account). Both the CLI and the local MCP server support it. Your AI can write an answer from up to eight HTTPS results.
+- Mwmbl returns titles and search excerpts in `results` with a provider-specific receipt. The worker sends one query to the search API and never opens result links.
+- Existing commands and MCP settings still use Codex unless you select Mwmbl. There is no automatic fallback between providers.
+- The Mwmbl offline self-test requires only Python. Tests cover query encoding, response limits, timeouts, provider errors, duplicate URLs, receipts and generated MCP settings.
+
 ## 0.2.0
 
 This release keeps the research JSON format and the pinned `codex-cli 0.171.0` requirement.
