@@ -1,0 +1,2 @@
+# Optional local MCP adapter. The standalone research CLI needs no packages.
+mcp==1.30.0

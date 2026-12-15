@@ -20,6 +20,7 @@ class InputTests(unittest.TestCase):
 
     def test_only_one_pipeline_line_ending_removed(self):
         self.assertEqual(research.read_question(io.BytesIO(b"one\r\ntwo\n\n")), "one\r\ntwo\n")
+        self.assertEqual(research.read_question(io.BytesIO(b"one\r")), "one\r")
 
     def test_bad_questions_return_json_error_without_worker(self):
         for data, expected in (
@@ -33,14 +34,72 @@ class InputTests(unittest.TestCase):
                 self.assertEqual(run.stdout, b"")
                 self.assertIn(expected, json.loads(run.stderr)["error"])
 
+
+class OptionTests(unittest.TestCase):
+    def run_cli(self, *args, data=b"", **env):
+        # Keep executable lookup offline even if an invalid option is accepted.
+        with tempfile.TemporaryDirectory() as empty:
+            return subprocess.run([sys.executable, "-B", research.__file__, *args],
+                                  env=dict(os.environ, PATH=empty, **env),
+                                  input=data, capture_output=True, timeout=10)
+
     def test_invalid_timeout_is_a_usage_error(self):
         for value in ("0", "-1", "99999999999999999999999999"):
             with self.subTest(value=value):
-                run = subprocess.run([sys.executable, research.__file__, "--timeout", value],
-                                     input=b"", capture_output=True, timeout=10)
+                run = self.run_cli("--timeout", value)
                 self.assertEqual(run.returncode, 2)
                 self.assertEqual(run.stdout, b"")
                 self.assertIn(b"--timeout", run.stderr)
+
+    def test_help_and_version_work_without_a_worker(self):
+        version = self.run_cli("--version")
+        self.assertEqual(version.returncode, 0)
+        self.assertEqual(version.stderr, b"")
+        self.assertEqual(version.stdout.decode().strip(), f"restricted-web-research {research.VERSION}")
+        help_run = self.run_cli("--help")
+        self.assertEqual(help_run.returncode, 0)
+        self.assertEqual(help_run.stderr, b"")
+        self.assertNotIn(b"--worker-session", help_run.stdout)
+        for term in (b"stdin", b"UTF-8", b"--self-test", b"180", b"15-second", b"--codex"):
+            self.assertIn(term, help_run.stdout)
+
+    def test_self_test_rejects_research_options(self):
+        for option in ("--codex=fixture.exe", "--timeout=1"):
+            with self.subTest(option=option):
+                run = self.run_cli("--self-test", option)
+                self.assertEqual(run.returncode, 2)
+                self.assertEqual(run.stdout, b"")
+                self.assertIn(b"--self-test", run.stderr)
+
+    def test_worker_typo_is_a_usage_error(self):
+        for args in (("--worker",), ("--worker", "fixture.exe")):
+            with self.subTest(args=args):
+                run = self.run_cli(*args)
+                self.assertEqual(run.returncode, 2)
+                self.assertEqual(run.stdout, b"")
+                self.assertIn(b"--codex", run.stderr)
+                self.assertIn(b"--worker", run.stderr)
+                self.assertNotIn(b"--worker-session", run.stderr)
+
+    def test_redirected_usage_is_utf8_even_with_legacy_pipe_encoding(self):
+        for encoding in ("cp1252", "utf-8"):
+            with self.subTest(encoding=encoding):
+                run = self.run_cli("--timeout=1\u00bd", PYTHONIOENCODING=encoding)
+                self.assertEqual(run.returncode, 2)
+                self.assertEqual(run.stdout, b"")
+                usage = run.stderr.decode("utf-8")
+                self.assertIn("--timeout", usage)
+                self.assertIn("1\u00bd", usage)
+
+    def test_dash_prefixed_binary_reaches_lookup_for_short_and_long_questions(self):
+        for size in (1, research.MAX_QUESTION_CHARS):
+            with self.subTest(size=size):
+                run = self.run_cli("--codex=-absent.exe", data=b"q" * size)
+                self.assertEqual(run.returncode, 1)
+                self.assertEqual(run.stdout, b"")
+                error = json.loads(run.stderr)
+                self.assertEqual(set(error), {"error"})
+                self.assertIn("--codex", error["error"])
 
 
 @unittest.skipUnless(os.name == "nt", "Windows executable lookup")
@@ -75,7 +134,8 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(args[-1], "-")
         self.assertEqual(args[args.index("--cd") + 1], "scratch")
         self.assertTrue({"--ephemeral", "--strict-config", "--ignore-user-config", "--ignore-rules"} <= set(args))
-        self.assertTrue({"windows.sandbox=mxc", "default_permissions=research",
+        self.assertEqual("windows.sandbox=mxc" in settings, sys.platform == "win32")
+        self.assertTrue({"default_permissions=research",
                          "permissions.research.filesystem={':minimal'='read'}",
                          "permissions.research.network.enabled=false", "web_search=live", "approval_policy=never",
                          "project_doc_max_bytes=0", "mcp_servers={}", "mcp_servers.node_repl.enabled=false"} <= settings)

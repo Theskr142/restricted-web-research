@@ -53,6 +53,23 @@ class ResearchTests(unittest.TestCase):
             with self.assertRaises(research.ResearchError):
                 research.result(stream(body))
 
+    def test_answer_text_round_trips_as_utf8(self):
+        self.answer["findings"][0]["fact"] = "🌍"
+        self.answer["limitations"] = ["雪\u2028é"]
+        answer = research.result(stream(self.answer))
+        self.assertEqual(answer["findings"], self.answer["findings"])
+        self.assertEqual(answer["limitations"], self.answer["limitations"])
+        for field in ("fact", "source_url", "limitations"):
+            with self.subTest(field=field):
+                row = self.answer["findings"][0].copy()
+                data = {"findings": [row], "limitations": []}
+                if field == "limitations":
+                    data[field].append("\udf0d")
+                else:
+                    row[field] += "\ud83c"
+                with self.assertRaises(research.ResearchError):
+                    research.result(stream(data))
+
     def test_invalid_links(self):
         for url in ("file:///sample", "http://example.org/", "https://localhost/",
                     "https://127.0.0.1/", "https://name:pwd@example.org/"):

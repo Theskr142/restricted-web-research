@@ -12,8 +12,8 @@ from unittest.mock import patch
 import research
 
 
-@unittest.skipUnless(sys.platform == "win32", "Windows worker lifecycle")
-class WindowsWorkerTests(unittest.TestCase):
+@unittest.skipUnless(sys.platform in ("win32", "linux", "darwin"), "Supported worker lifecycle")
+class WorkerTests(unittest.TestCase):
     def run_script(self, code, directory, timeout=5, payload=None):
         return research.run_worker([sys.executable, "-I", "-c", code],
                                    directory, timeout, payload)
@@ -35,6 +35,7 @@ class WindowsWorkerTests(unittest.TestCase):
                 self.run_script(code, directory, timeout=1, payload=b"x" * 48000)
             self.assertLess(time.monotonic() - start, 6)
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows Job Object")
     def test_killing_cli_releases_worker_tree_and_workspace(self):
         # Copy the entry point. The shim routes its native executable call to
         # a Python fixture inside the real Windows Job Object.
@@ -42,6 +43,7 @@ class WindowsWorkerTests(unittest.TestCase):
             root = Path(folder)
             script = Path(research.__file__).resolve()
             shutil.copyfile(script, root / script.name)
+            shutil.copyfile(research.SCHEMA, root / research.SCHEMA.name)
             supervisor = script.with_name("win_worker.py")
             fixture = root / "fixture.py"
             held = ("import os, time; from pathlib import Path; "
@@ -78,6 +80,7 @@ class WindowsWorkerTests(unittest.TestCase):
                     time.sleep(0.02)
                 self.assertEqual(list(scratch.iterdir()), [])
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows Job Object")
     def test_descendant_cannot_hold_temp_directory_or_pipes(self):
         # The child keeps a file and both output pipes open. It signals readiness
         # before its parent chooses to exit normally or to wait for a timeout.
@@ -122,6 +125,18 @@ class WindowsWorkerTests(unittest.TestCase):
                     with self.assertRaisesRegex(research.ResearchError, reason):
                         research.research("Public question", sys.executable, 5)
                 self.assertEqual(run.call_count, 1)
+                self.assertFalse(Path(run.call_args.args[1]).exists())
+
+    def test_deadlines_are_independent_and_name_the_failed_step(self):
+        version = subprocess.CompletedProcess([], 0, research.TESTED_VERSION.encode(), b"")
+        for responses, expected, deadlines in (
+            ([subprocess.TimeoutExpired([], 15)], "version check timed out after 15 seconds", [15]),
+            ([version, subprocess.TimeoutExpired([], 1)], "Research timed out after 1 second\\.", [15, 1]),
+        ):
+            with self.subTest(expected=expected), patch.object(research, "run_worker", side_effect=responses) as run:
+                with self.assertRaisesRegex(research.ResearchError, expected):
+                    research.research("Public question", sys.executable, 1)
+                self.assertEqual([call.args[2] for call in run.call_args_list], deadlines)
                 self.assertFalse(Path(run.call_args.args[1]).exists())
 
     def test_invalid_utf8_worker_stdout_fails_and_removes_directory(self):

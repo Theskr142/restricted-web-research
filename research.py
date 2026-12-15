@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Run a public question in a restricted Codex process; emit one JSON result."""
+"""Read one UTF-8 public question from stdin and write one JSON result to stdout."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
@@ -9,17 +9,26 @@ import json
 import os
 from pathlib import Path
 import re
+import selectors
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 from urllib.parse import urlsplit
 
+VERSION = "0.2.0"
 TESTED_VERSION = "codex-cli 0.171.0"
+WINDOWS = sys.platform == "win32"
+DEFAULT_BINARY = "codex.exe" if WINDOWS else "codex"
+CHECK_TIMEOUT = 15
+DEFAULT_TIMEOUT = 180
 MAX_QUESTION_CHARS = 12000
 MAX_WORKER_STDOUT = 8 * 1024 * 1024
 MAX_WORKER_STDERR = 1024 * 1024
 SCHEMA = Path(__file__).resolve().with_name("result.schema.json")
+SUPERVISOR = Path(__file__).resolve().with_name("win_worker.py")
 DISABLED = """
 apps plugins remote_plugin hooks browser_use browser_use_external in_app_browser
 computer_use in_app_local_automation multi_agent multi_agent_v2 enable_fanout
@@ -45,8 +54,10 @@ def command(executable, directory):
     args = [executable, "exec", "--json", "--ephemeral", "--strict-config",
             "--ignore-user-config", "--ignore-rules", "--skip-git-repo-check",
             "--cd", directory, "--output-schema", str(SCHEMA)]
+    if WINDOWS:
+        args.extend(["-c", "windows.sandbox=mxc"])
     for setting in (
-        "windows.sandbox=mxc", "default_permissions=research",
+        "default_permissions=research",
         "permissions.research.filesystem={':minimal'='read'}",
         "permissions.research.network.enabled=false", "approval_policy=never",
         "web_search=live", "allow_login_shell=false", "project_doc_max_bytes=0",
@@ -87,6 +98,34 @@ def citation(url):
             return
     if not address.is_global or address.is_multicast:
         raise ValueError
+
+
+def answer_text(value):
+    if not isinstance(value, str):
+        raise ValueError
+    # JSON escapes can represent a lone surrogate even in a valid UTF-8 stream.
+    # Callers must be able to encode every returned string as UTF-8.
+    value.encode("utf-8")
+    return value
+
+
+def validate_answer(data):
+    """Validate the worker's two fields and count distinct source strings."""
+    if not isinstance(data, dict) or set(data) != {"findings", "limitations"}:
+        raise ValueError
+    if not isinstance(data["findings"], list) or not isinstance(data["limitations"], list):
+        raise ValueError
+    for limitation in data["limitations"]:
+        answer_text(limitation)
+    urls = set()
+    for row in data["findings"]:
+        if not isinstance(row, dict) or set(row) != {"fact", "source_url"}:
+            raise ValueError
+        if not answer_text(row["fact"]).strip():
+            raise ValueError
+        citation(answer_text(row["source_url"]))
+        urls.add(row["source_url"])
+    return len(urls)
 
 
 def result(events):
@@ -135,16 +174,8 @@ def result(events):
         if turn != "completed" or not searched:
             raise ResearchError("No completed turn with an observed hosted search.")
         data = json.loads(final)
-        if set(data) != {"findings", "limitations"} or not isinstance(data["findings"], list):
-            raise ValueError
-        if not isinstance(data["limitations"], list) or not all(isinstance(x, str) for x in data["limitations"]):
-            raise ValueError
-        for row in data["findings"]:
-            if set(row) != {"fact", "source_url"} or not isinstance(row["fact"], str) or not row["fact"].strip():
-                raise ValueError
-            citation(row["source_url"])
-        urls = {row["source_url"] for row in data["findings"]}
-        data["receipt"] = {"hosted_search_observed": True, "distinct_source_urls": len(urls)}
+        count = validate_answer(data)
+        data["receipt"] = {"hosted_search_observed": True, "distinct_source_urls": count}
         return data
     except (TypeError, ValueError, KeyError, AttributeError, RecursionError) as exc:
         raise ResearchError("Unexpected worker response; no findings released.") from exc
@@ -208,18 +239,18 @@ def resolve_executable(binary):
     # Windows executable discovery may implicitly search the caller's directory.
     # Search only absolute PATH entries unless the caller explicitly names a path.
     path = Path(binary)
-    if path.name and not path.suffix:
+    if WINDOWS and path.name and not path.suffix:
         path = path.with_suffix(".exe")
-    if path.suffix.lower() == ".exe":
+    if not WINDOWS or path.suffix.lower() == ".exe":
         if os.path.dirname(binary):
             candidates = (path,)
         else:
             roots = (Path(entry.strip('"')) for entry in os.environ.get("PATH", "").split(os.pathsep))
             candidates = (root / path for root in roots if root.is_absolute())
         for candidate in candidates:
-            if candidate.is_file():
+            if candidate.is_file() and (WINDOWS or os.access(candidate, os.X_OK)):
                 return str(candidate.resolve(strict=True))
-    raise ResearchError("Supply the installed codex.exe via --codex or PATH.")
+    raise ResearchError(f"Supply the installed {DEFAULT_BINARY} via --codex or PATH.")
 
 
 class CallerLifetime:
@@ -237,13 +268,13 @@ class CallerLifetime:
             with self.lock:
                 self.closed = True
                 if self.process is not None:
-                    self.process.kill()
+                    stop_worker(self.process)
 
     @contextmanager
     def supervise(self, process):
         with self.lock:
             if self.closed:
-                process.kill()
+                stop_worker(process)
                 raise ResearchError("The research caller exited.")
             self.process = process
         try:
@@ -253,9 +284,82 @@ class CallerLifetime:
                 self.process = None
 
 
+def stop_worker(process):
+    if WINDOWS:
+        process.kill()  # Closing the supervisor also closes its Job Object.
+    else:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
+def run_posix_worker(args, directory, timeout, payload, lifetime):
+    # Each invocation leads its own process group. A descendant can keep the
+    # pipes open after the leader exits, so never wait for EOF unconditionally.
+    with (
+        selectors.DefaultSelector() as selector,
+        subprocess.Popen(args, cwd=directory, start_new_session=True, bufsize=0,
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process,
+        lifetime.supervise(process) if lifetime is not None else nullcontext(),
+    ):
+        stopped = False
+        try:
+            deadline = time.monotonic() + timeout
+            output, diagnostics = bytearray(), bytearray()
+            pending = memoryview(payload or b"")
+            for pipe in (process.stdin, process.stdout, process.stderr):
+                os.set_blocking(pipe.fileno(), False)
+            selector.register(process.stdout, selectors.EVENT_READ, (output, MAX_WORKER_STDOUT))
+            selector.register(process.stderr, selectors.EVENT_READ, (diagnostics, MAX_WORKER_STDERR))
+            if pending:
+                selector.register(process.stdin, selectors.EVENT_WRITE)
+            else:
+                process.stdin.close()
+
+            while selector.get_map():
+                if not stopped and process.poll() is not None:
+                    stop_worker(process)
+                    stopped = True
+                    # Drain buffered data after group exit. A separately detached
+                    # process is outside this group and must not hold up the caller.
+                    deadline = time.monotonic() + 1
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    if stopped:
+                        raise ResearchError("Worker output did not close. No findings released.")
+                    raise subprocess.TimeoutExpired(args, timeout)
+                for key, mask in selector.select(min(remaining, 0.05)):
+                    try:
+                        if mask & selectors.EVENT_WRITE:
+                            pending = pending[os.write(key.fd, pending):]
+                            if pending:
+                                continue
+                        else:
+                            buffer, limit = key.data
+                            chunk = os.read(key.fd, min(65536, limit + 1 - len(buffer)))
+                            if chunk:
+                                buffer.extend(chunk)
+                                if len(buffer) > limit:
+                                    raise ResearchError("Worker output exceeded the size limit; no findings released.")
+                                continue
+                    except BlockingIOError:
+                        continue
+                    except BrokenPipeError:
+                        pass  # A worker can exit before reading its full input.
+                    selector.unregister(key.fileobj)
+                    key.fileobj.close()
+            process.wait(timeout=max(0, deadline - time.monotonic()))
+            return subprocess.CompletedProcess(args, process.returncode, bytes(output), bytes(diagnostics))
+        finally:
+            if not stopped:
+                stop_worker(process)
+
+
 def run_worker(args, directory, timeout, payload=None, *, lifetime=None):
-    supervisor = Path(__file__).resolve().with_name("win_worker.py")
-    with subprocess.Popen([sys.executable, "-I", str(supervisor), *args], cwd=directory,
+    if not WINDOWS:
+        return run_posix_worker(args, directory, timeout, payload, lifetime)
+    with subprocess.Popen([sys.executable, "-I", str(SUPERVISOR), *args], cwd=directory,
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE) as process, (
             lifetime.supervise(process) if lifetime is not None else nullcontext()):
@@ -301,19 +405,74 @@ def validate_question(question):
         raise ResearchError("Supply a public question of 1 to 12000 characters.")
 
 
+def schema_properties(node, fields):
+    """Check the required fields shared by the worker schema and result()."""
+    props = node["properties"]
+    required = node["required"]
+    if (node["type"] != "object" or node["additionalProperties"] is not False
+            or not isinstance(required, list) or sorted(required) != sorted(fields)
+            or not isinstance(props, dict) or props.keys() != fields.keys()
+            or any(props[name]["type"] != kind for name, kind in fields.items())):
+        raise ValueError
+    return props
+
+
+def check_platform():
+    if sys.platform not in {"win32", "linux", "darwin"}:
+        raise ResearchError("Use Windows, Linux or macOS with a supported Codex CLI.")
+
+
+def check_installation():
+    check_platform()
+    if WINDOWS and not SUPERVISOR.is_file():
+        raise ResearchError("Missing win_worker.py. Extract the complete package beside research.py.")
+    try:
+        schema = json.loads(SCHEMA.read_bytes())
+        props = schema_properties(schema, {"findings": "array", "limitations": "array"})
+        schema_properties(props["findings"]["items"], {"fact": "string", "source_url": "string"})
+        if props["limitations"]["items"]["type"] != "string":
+            raise ValueError
+    except (OSError, KeyError, TypeError, ValueError, RecursionError) as exc:
+        raise ResearchError("Missing or invalid result.schema.json. Extract the complete package.") from exc
+
+
+def self_test():
+    """Check the local worker path without starting Codex or making a search."""
+    check_installation()
+    payload = "UTF-8 \u96ea\nline two\r\n".encode("utf-8")
+    echo = [sys.executable, "-I", "-c", "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())"]
+    with tempfile.TemporaryDirectory(prefix="public-research-") as directory:
+        try:
+            probe = run_worker(echo, directory, CHECK_TIMEOUT, payload)
+        except subprocess.TimeoutExpired as exc:
+            raise ResearchError(f"Offline self-test timed out after {CHECK_TIMEOUT} seconds.") from exc
+        if probe.returncode or probe.stdout != payload:
+            raise ResearchError("Offline worker self-test failed. Check Python and the extracted files.")
+    return {"status": "ok", "version": VERSION, "required_codex": TESTED_VERSION,
+            "search_performed": False}
+
+
 def research(question, binary, timeout, *, lifetime=None):
     validate_question(question)
-    if sys.platform != "win32":
-        raise ResearchError("This release supports Windows workers only.")
+    check_installation()
     executable = resolve_executable(binary)
     with tempfile.TemporaryDirectory(prefix="public-research-") as directory:
-        version = run_worker([executable, "--version"], directory, 15, lifetime=lifetime)
+        try:
+            version = run_worker([executable, "--version"], directory, CHECK_TIMEOUT, lifetime=lifetime)
+        except subprocess.TimeoutExpired as exc:
+            raise ResearchError(f"Codex version check timed out after {CHECK_TIMEOUT} seconds. "
+                                "Check the installation.") from exc
         if version.returncode:
             raise ResearchError("Codex version check failed. Check the installation.")
         if version.stdout.strip() != TESTED_VERSION.encode("ascii"):
             raise ResearchError("Unsupported Codex CLI. This profile was tested with " + TESTED_VERSION)
-        worker = run_worker(command(executable, directory), directory, timeout,
-                            (PROMPT + question).encode("utf-8"), lifetime=lifetime)
+        try:
+            worker = run_worker(command(executable, directory), directory, timeout,
+                                (PROMPT + question).encode("utf-8"), lifetime=lifetime)
+        except subprocess.TimeoutExpired as exc:
+            unit = "second" if timeout == 1 else "seconds"
+            raise ResearchError(f"Research timed out after {timeout} {unit}. "
+                                "Use --timeout to allow more time.") from exc
         if worker.returncode:
             raise ResearchError(failed_worker_message(worker))
         try:
@@ -323,49 +482,84 @@ def research(question, binary, timeout, *, lifetime=None):
         return result(events)
 
 
+def session_command(binary, timeout):
+    """Start a separate session owned by the CLI or by the local MCP server."""
+    # Keep a name like "-worker.exe" attached to its option on the second parse.
+    command_line = [sys.executable, "-I", str(Path(__file__).resolve()), "--worker-session",
+                    f"--codex={binary}", "--timeout", str(timeout)]
+    options = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if WINDOWS else {"start_new_session": True}
+    return command_line, options
+
+
+def session_frame(question):
+    return json.dumps(question).encode("ascii") + b"\n"
+
+
 def call_session(question, binary, timeout):
     # The session owns the temporary directory. Keeping its control pipe open
     # lets it distinguish normal execution from abrupt termination of this CLI.
-    command_line = [sys.executable, "-I", str(Path(__file__).resolve()), "--worker-session",
-                    "--codex", binary, "--timeout", str(timeout)]
-    with subprocess.Popen(command_line, stdin=subprocess.PIPE,
-                          creationflags=subprocess.CREATE_NEW_PROCESS_GROUP) as session:
+    command_line, options = session_command(binary, timeout)
+    with subprocess.Popen(command_line, stdin=subprocess.PIPE, **options) as session:
         try:
-            session.stdin.write(json.dumps(question).encode("ascii") + b"\n")
+            session.stdin.write(session_frame(question))
             session.stdin.flush()
             return session.wait()
         finally:
             session.stdin.close()
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--codex", default="codex.exe", help="trusted Codex binary path")
-    parser.add_argument("--timeout", type=int, default=180, help="worker timeout in seconds")
+def parse_args():
+    parser = argparse.ArgumentParser(
+        description=__doc__, allow_abbrev=False,
+        epilog=(f"Research requires {TESTED_VERSION} and a signed-in account. "
+                f"Questions may contain up to {MAX_QUESTION_CHARS:,} characters. "
+                "Exit 0 means success, 1 reports a JSON error on stderr and 2 indicates invalid options."))
+    parser.add_argument("--version", action="version", version=f"restricted-web-research {VERSION}")
+    parser.add_argument("--self-test", action="store_true",
+                        help="check the local files and worker offline, without running Codex")
+    parser.add_argument("--codex", metavar="EXE", help=f"trusted Codex executable, defaulting to {DEFAULT_BINARY} on PATH")
+    parser.add_argument("--timeout", type=int, metavar="SECONDS",
+                        help=f"research deadline in whole seconds, {DEFAULT_TIMEOUT} by default. "
+                             f"The version check has a separate {CHECK_TIMEOUT}-second deadline.")
     parser.add_argument("--worker-session", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.self_test and (args.codex is not None or args.timeout is not None or args.worker_session):
+        parser.error("--self-test runs alone, without a worker path or timeout")
+    if args.codex is None:
+        args.codex = DEFAULT_BINARY
+    if args.timeout is None:
+        args.timeout = DEFAULT_TIMEOUT
     if not 1 <= args.timeout <= int(threading.TIMEOUT_MAX):
         parser.error(f"--timeout must be between 1 and {int(threading.TIMEOUT_MAX)} seconds")
+    return args
+
+
+def run_session(args):
+    # json.dumps uses at most 12 ASCII bytes per code point, plus quotes and LF.
+    frame = sys.stdin.buffer.readline(12 * MAX_QUESTION_CHARS + 4)
+    if not frame.endswith(b"\n"):
+        raise ResearchError("Invalid worker session request.")
     try:
-        if not args.worker_session:
+        question = json.loads(frame)
+    except (ValueError, RecursionError) as exc:
+        raise ResearchError("Invalid worker session request.") from exc
+    lifetime = CallerLifetime()
+    threading.Thread(target=lifetime.watch, args=(sys.stdin.fileno(),), daemon=True).start()
+    return research(question, args.codex, args.timeout, lifetime=lifetime)
+
+
+def main():
+    args = parse_args()
+    try:
+        if args.self_test:
+            data = self_test()
+        elif args.worker_session:
+            data = run_session(args)
+        else:
             question = read_question(sys.stdin.buffer)
             validate_question(question)
-            if sys.platform != "win32":
-                raise ResearchError("This release supports Windows workers only.")
+            check_platform()
             return call_session(question, args.codex, args.timeout)
-        # json.dumps uses at most 12 ASCII bytes per code point, plus quotes and LF.
-        frame = sys.stdin.buffer.readline(12 * MAX_QUESTION_CHARS + 4)
-        if not frame.endswith(b"\n"):
-            raise ResearchError("Invalid worker session request.")
-        try:
-            question = json.loads(frame)
-        except (ValueError, RecursionError) as exc:
-            raise ResearchError("Invalid worker session request.") from exc
-        lifetime = CallerLifetime()
-        threading.Thread(target=lifetime.watch, args=(sys.stdin.fileno(),), daemon=True).start()
-        data = research(question, args.codex, args.timeout, lifetime=lifetime)
-    except subprocess.TimeoutExpired:
-        error = "Research timed out."
     except (OSError, UnicodeError):
         error = "Could not read input or start the worker. Use UTF-8 input and check the installation."
     except ResearchError as exc:
@@ -378,4 +572,8 @@ def main():
 
 
 if __name__ == "__main__":
+    # On Windows, redirected streams may otherwise use a legacy code page.
+    # Configure them before argparse writes usage text, including bad arguments.
+    sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="backslashreplace")
     sys.exit(main())
