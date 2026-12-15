@@ -1,8 +1,23 @@
+<a href="https://theskr142.github.io/#research"><img align="right" src="https://theskr142.github.io/assets/web-logo.png" width="56" alt="Restricted web research for agents project page"></a>
+
 # Restricted web research for agents
 
 Give an agent a way to look up a public fact without passing its chat history, files, or account connectors into the research prompt. A caller sends one question on standard input. A separate Codex CLI worker searches the web, and the caller gets JSON with findings, source links, and limitations.
 
 The wrapper reports success only after it observes a completed hosted search, a subsequent answer, and completion of that same turn. Any further event invalidates the receipt. The receipt counts the distinct URL strings in the answer. Review each source to see whether it supports the claim.
+
+[Watch the 12-second walkthrough](https://theskr142.github.io/#research) · [Jump to setup](#try-it-on-windows)
+
+<a href="https://theskr142.github.io/#research"><img src="https://theskr142.github.io/assets/web-poster.png" width="760" alt="The IANA example with one source link and an observed search receipt."></a>
+
+<details>
+<summary>View the animated example here</summary>
+
+<img src="https://theskr142.github.io/assets/web.gif" width="760" alt="A public question about example.com leads to an IANA source and a search receipt.">
+
+This illustration formats the [sample JSON](#calling-from-another-agent) for readability. Check the linked evidence before using a finding.
+
+</details>
 
 ## Try it on Windows
 
