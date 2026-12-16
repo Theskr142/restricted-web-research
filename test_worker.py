@@ -60,7 +60,7 @@ class WorkerTests(unittest.TestCase):
             ready = root / "ready"
             scratch = root / "scratch"
             scratch.mkdir()
-            env = dict(os.environ, TMP=str(scratch), TEMP=str(scratch), READY=str(ready))
+            env = dict(os.environ, TMP=str(scratch), TEMP=str(scratch), TMPDIR=str(scratch), READY=str(ready))
             with subprocess.Popen([sys.executable, "-I", str(root / script.name), "--codex", sys.executable],
                                   env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE) as cli:

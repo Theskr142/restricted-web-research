@@ -26,8 +26,16 @@ class ReleaseTests(unittest.TestCase):
                 self.assertEqual(bundle.namelist(), names)
                 for name in ("research.py", "win_worker.py", "result.schema.json", "LICENSE", "README.md",
                              "research_mcp.py", "requirements-mcp.txt", "MCP.md", "test_posix.py", "test_mcp.py",
-                             "mwmbl_search.py", "test_mwmbl.py"):
+                             "mwmbl_search.py", "test_mwmbl.py", "page_reader.py", "test_page_reader.py",
+                             "browser_app.py", "BROWSER.md", "browser_dom.js", "browser_chromium.py",
+                             "browser_worker.py", "browser_guest.py", "browser_vm.py", "browser_qemu.py",
+                             "browser_pdf.py", "browser_fetch.py", "setup_browser.py",
+                             "test_browser_vm.py", "test_setup_browser.py", "test_browser_worker.py",
+                             "test_interactive.py", "test_browser_dom.py", "test_browser_mcp.py"):
                     self.assertIn(name, build_release.FILES)
+                self.assertEqual(len(names), len(set(names)))
+                self.assertFalse(any(Path(filename).parent != Path(".") or filename.startswith(".")
+                                     for filename in build_release.FILES))
             digest = sha256(archive.read_bytes()).hexdigest()
             self.assertEqual(checksum.read_text(encoding="ascii"), f"{digest}  {archive.name}\n")
 
@@ -132,6 +140,14 @@ class PortableTests(unittest.TestCase):
                     self.assertIn(filename, json.loads(run.stderr)["error"])
                 finally:
                     path.write_bytes(original)
+
+    def test_browser_is_optional_and_offers_setup_in_a_fresh_copy(self):
+        run = subprocess.run([sys.executable, "-I", str(self.package / "research.py"), "--browse", "--self-test"],
+                             cwd=self.root, stdin=subprocess.DEVNULL, capture_output=True, timeout=25)
+        self.assertEqual((run.returncode, run.stdout), (1, b""))
+        self.assertIn("setup_browser.py", json.loads(run.stderr)["error"])
+        self.assertFalse((self.package / ".browser-runtime").exists())
+        self.assertEqual(self.run_check().returncode, 0)
 
     def test_incompatible_nested_schema_is_reported_before_a_worker_runs(self):
         path = self.package / "result.schema.json"

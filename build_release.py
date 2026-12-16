@@ -14,6 +14,13 @@ NAME = f"restricted-web-research-{VERSION}"
 FILES = (
     "README.md", "LICENSE", "CHANGELOG.md",
     "research.py", "win_worker.py", "result.schema.json", "mwmbl_search.py", "test_mwmbl.py",
+    "page_reader.py", "test_page_reader.py",
+    "BROWSER.md", "browser_app.py", "setup_browser.py", "browser_qemu.py", "browser_vm.py",
+    "browser_worker.py", "browser_fetch.py", "browser_guest.py", "browser_chromium.py",
+    "browser_dom.js", "browser_pdf.py",
+    "test_browser_app.py", "test_browser_chromium.py", "test_browser_cli.py", "test_browser_dom.py",
+    "test_browser_fetch.py", "test_browser_mcp.py", "test_browser_pdf.py", "test_browser_qemu.py",
+    "test_browser_vm.py", "test_browser_worker.py", "test_setup_browser.py", "test_interactive.py",
     "research_mcp.py", "requirements-mcp.txt", "MCP.md", "test_mcp.py", "test_posix.py",
     "build_release.py", "test_cli.py", "test_contract.py", "test_example.py",
     "test_integration.py", "test_research.py", "test_release.py", "test_worker.py",

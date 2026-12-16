@@ -3,6 +3,7 @@
 import asyncio
 from contextlib import asynccontextmanager, suppress
 from datetime import timedelta
+from hashlib import sha256
 from importlib.util import find_spec
 import json
 import os
@@ -21,6 +22,18 @@ if HAS_SDK:
 
 
 TOOL = "research_public_web"
+READ_TOOL = "read_public_page"
+FAKE_PAGE_FETCH = '''
+def fetch(url):
+    from pathlib import Path
+    root = Path(__file__).parent
+    (root / "requested").write_text(url, encoding="utf-8")
+    return url, 0, "text/html", "utf-8", (root / "sample.html").read_bytes()
+
+if __name__ == "__main__":
+    sys.exit(main())
+'''
+
 FAKE_MAIN = '''
 def research(question, binary, timeout, *, lifetime=None):
     root = Path(__file__).parent
@@ -52,7 +65,8 @@ if __name__ == "__main__":
 
 @unittest.skipUnless(HAS_SDK, "Optional MCP SDK is not installed")
 class McpTests(unittest.IsolatedAsyncioTestCase):
-    async def test_anonymous_config_can_be_used_with_no_codex_installation(self):
+    @asynccontextmanager
+    async def anonymous_client(self, *, reader=False):
         from test_mwmbl import install_fixture
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -61,44 +75,106 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
             package.mkdir()
             install_fixture(package)
             script = package / "research_mcp.py"
+            flags = ["--provider", "mwmbl"]
+            if reader:
+                flags.append("--enable-page-read")
+                source = Path(__file__).with_name("page_reader.py").read_text(encoding="utf-8")
+                definitions, marker, _ = source.partition('if __name__ == "__main__":')
+                self.assertTrue(marker)
+                self.assertIn("def fetch(", definitions)
+                (package / "page_reader.py").write_text(definitions + FAKE_PAGE_FETCH, encoding="utf-8")
             empty = root / "empty"
             empty.mkdir()
             env = {"PATH": str(empty), "CODEX_HOME": str(empty), "RESEARCH_FIXTURE_MARKER": "test"}
             run = await asyncio.to_thread(
-                subprocess.run, [sys.executable, "-I", str(script), "--provider", "mwmbl", "--print-config"],
+                subprocess.run, [sys.executable, "-I", str(script), *flags, "--print-config"],
                 cwd=root, env=dict(os.environ, **env), capture_output=True, timeout=20, stdin=subprocess.DEVNULL)
             self.assertEqual(run.returncode, 0, run.stderr)
             self.assertEqual(run.stderr, b"")
             entry = json.loads(run.stdout)["mcpServers"]["restricted-web-research"]
-            self.assertEqual(entry, {"command": sys.executable,
-                              "args": ["-I", str(script), "--provider", "mwmbl", "--timeout", "30"]})
+            if reader:
+                self.assertIn("--enable-page-read", entry["args"])
+            else:
+                self.assertEqual(entry, {"command": sys.executable,
+                                  "args": ["-I", str(script), "--provider", "mwmbl", "--timeout", "30"]})
             params = StdioServerParameters(**entry, cwd=root, env=env)
             async with stdio_client(params) as streams:
                 async with ClientSession(*streams, read_timeout_seconds=timedelta(seconds=25)) as session:
                     await session.initialize()
-                    tools = (await session.list_tools()).tools
-                    self.assertEqual([tool.name for tool in tools], [TOOL])
-                    self.assertIn("Mwmbl", tools[0].description)
-                    self.assertEqual(tools[0].inputSchema["properties"]["question"]["maxLength"], 512)
-                    for args in ({"question": "q" * 513}, {"question": "q", "provider": "codex"},
-                                 {"question": "q", "url": "https://example.org/"}, {"question": "  "}):
-                        self.assertTrue((await session.call_tool(TOOL, args)).isError)
-                    failure = await session.call_tool(TOOL, {"question": "busy"})
-                    self.assertTrue(failure.isError)
-                    self.assertIn("limit", failure.content[0].text)
-                    start = time.monotonic()
-                    queries = ["First 雪", "Second 🌍"]
-                    replies = await asyncio.gather(*(session.call_tool(TOOL, {"question": q}) for q in queries))
-                    self.assertGreaterEqual(time.monotonic() - start, 0.9)
-                    for query, reply in zip(queries, replies):
-                        self.assertFalse(reply.isError, reply.content)
-                        result = reply.structuredContent
-                        self.assertEqual(json.loads(reply.content[0].text), result)
-                        self.assertEqual(result["results"][0]["title"], query)
-                        self.assertEqual(result["receipt"]["provider"], "mwmbl")
-                        self.assertFalse(result["receipt"]["hosted_search_observed"])
-                        self.assertEqual(result["receipt"]["distinct_source_urls"], 1)
+                    yield session, package
             self.assertEqual(list(empty.iterdir()), [])
+
+    async def test_anonymous_config_can_be_used_with_no_codex_installation(self):
+        async with self.anonymous_client() as (session, _):
+            tools = (await session.list_tools()).tools
+            self.assertEqual([tool.name for tool in tools], [TOOL])
+            self.assertIn("Mwmbl", tools[0].description)
+            self.assertEqual(tools[0].inputSchema["properties"]["question"]["maxLength"], 512)
+            for args in ({"question": "q" * 513}, {"question": "q", "provider": "codex"},
+                         {"question": "q", "url": "https://example.org/"}, {"question": "  "}):
+                self.assertTrue((await session.call_tool(TOOL, args)).isError)
+            failure = await session.call_tool(TOOL, {"question": "busy"})
+            self.assertTrue(failure.isError)
+            self.assertIn("limit", failure.content[0].text)
+            start = time.monotonic()
+            queries = ["First 雪", "Second 🌍"]
+            replies = await asyncio.gather(*(session.call_tool(TOOL, {"question": q}) for q in queries))
+            self.assertGreaterEqual(time.monotonic() - start, 0.9)
+            for query, reply in zip(queries, replies):
+                self.assertFalse(reply.isError, reply.content)
+                result = reply.structuredContent
+                self.assertEqual(json.loads(reply.content[0].text), result)
+                self.assertEqual(result["results"][0]["title"], query)
+                self.assertEqual(result["receipt"]["provider"], "mwmbl")
+                self.assertFalse(result["receipt"]["hosted_search_observed"])
+                self.assertEqual(result["receipt"]["distinct_source_urls"], 1)
+
+    async def test_opt_in_reader_requires_a_search_result_and_paginates_unicode(self):
+        async with self.anonymous_client(reader=True) as (session, package):
+            tools = {tool.name: tool for tool in (await session.list_tools()).tools}
+            self.assertEqual(set(tools), {TOOL, READ_TOOL})
+            schema = tools[READ_TOOL].inputSchema
+            self.assertEqual(schema["required"], ["url"])
+            self.assertEqual(set(schema["properties"]), {"url", "offset"})
+            self.assertEqual(schema["properties"]["url"]["type"], "string")
+            self.assertEqual(schema["properties"]["offset"]["type"], "integer")
+
+            url = "https://example.org/"
+            text = "雪" * 15999 + "🌍é tail"
+            html = f"<html><head><title>Test page</title></head><body><p>{text}</p></body></html>"
+            (package / "sample.html").write_bytes(html.encode("utf-8"))
+            self.assertTrue((await session.call_tool(READ_TOOL, {"url": url})).isError)
+            search = await session.call_tool(TOOL, {"question": "example"})
+            self.assertFalse(search.isError, search.content)
+            self.assertEqual(search.structuredContent["results"][0]["source_url"], url)
+            for args in ({}, {"url": url + "other"}, {"url": url, "offset": -1},
+                         {"url": url, "offset": True}, {"url": url, "offset": "1"}, {"url": url, "limit": 1}):
+                failure = await session.call_tool(READ_TOOL, args)
+                self.assertTrue(failure.isError, args)
+                self.assertIsNone(failure.structuredContent)
+            self.assertFalse((package / "requested").exists())
+
+            # A valid integer can still be beyond the fetched document. A
+            # failed read must leave the session usable for the correct offset.
+            outside = await session.call_tool(READ_TOOL, {"url": url, "offset": len(text)})
+            self.assertTrue(outside.isError)
+            self.assertIsNone(outside.structuredContent)
+            for offset, next_offset in ((0, 16000), (16000, None)):
+                args = {"url": url} if not offset else {"url": url, "offset": offset}
+                reply = await session.call_tool(READ_TOOL, args)
+                self.assertFalse(reply.isError, reply.content)
+                result = reply.structuredContent
+                self.assertEqual(json.loads(reply.content[0].text), result)
+                self.assertEqual((package / "requested").read_text(encoding="utf-8"), url)
+                page = result["page"]
+                self.assertEqual((page["source_url"], page["title"]), (url, "Test page"))
+                self.assertEqual((page["offset"], page["next_offset"]), (offset, next_offset))
+                self.assertEqual(page["text"], text[offset:next_offset])
+                self.assertEqual(page["total_characters"], len(text))
+                self.assertEqual(page["text_sha256"], sha256(text.encode("utf-8")).hexdigest())
+                self.assertTrue(result["limitations"])
+                self.assertEqual(result["receipt"], {"page_read_observed": True, "requested_url": url,
+                                                      "characters_returned": len(page["text"])})
 
     def test_generated_settings_use_absolute_paths_without_launching_a_worker(self):
         server = Path(__file__).resolve().with_name("research_mcp.py")
